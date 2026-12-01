@@ -1,0 +1,82 @@
+name: GPU Simulator
+
+# Optional, non-required check. The build-and-test job has no GPU, so the four GPU tests
+# (gpu_undistort, gpu_crop, gpu_voxel, gpu_pillar) skip themselves there. This job runs the
+# whole ctest suite on a simulated NVIDIA H100 (https://github.com/pantheongpu/pantheonsim),
+# so the kernels are checked against the CPU reference. The simulator is functional only and
+# has no timing model, so this complements real-GPU testing and does not replace it.
+#
+# The job fails on a failed or skipped test, on a simulator or device error, and if the
+# simulator did not record launches of the undistort, crop, voxel and pillar kernels.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [ main ]
+    paths:
+      - "src/**"
+      - "include/**"
+      - "tests/**"
+      - "CMakeLists.txt"
+      - ".github/workflows/gpu-sim.yml"
+
+concurrency:
+  group: gpu-sim-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  gpu-tests:
+    name: GPU tests (simulated H100)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          persist-credentials: false
+
+      - name: Set up the simulated GPU and CUDA toolkit
+        uses: pantheongpu/setup-pantheonsim@deff5781e8adfd83dec98dd5242dcbc96a564773 # v0.1.10
+        with:
+          gpu: nvidia/h100
+          cuda-toolkit: "12.6"
+
+      # The simulator runs PTX (90-virtual) and needs the shared CUDA runtime.
+      - name: Configure
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.6/bin/nvcc \
+            -DCUDAToolkit_ROOT=/usr/local/cuda-12.6 \
+            -DCMAKE_CUDA_ARCHITECTURES=90-virtual \
+            -DCMAKE_CUDA_RUNTIME_LIBRARY=Shared
+
+      - name: Build the tests
+        run: |
+          cmake --build build -j3 --target test_cpu_filters test_undistort test_gpu_undistort \
+            test_gpu_crop test_gpu_voxel test_gpu_pillar
+
+      - name: Run the tests
+        run: |
+          status=0
+          vgpu run --counters ctest --test-dir build -V --no-tests=error --timeout 1800 \
+            > ctest.log 2> ctest.err || status=$?
+          # the test output without the simulator's per-launch counter lines
+          grep -v "\[vgpu\]\[counters\]" ctest.log > tests.log || true
+          grep -E "^[0-9]+: \[ +(OK|FAILED|SKIPPED) +\]|max |checked |Test +#[0-9]+:|tests passed" tests.log || true
+          cat ctest.err
+          if [ "$status" -ne 0 ]; then tail -n 200 tests.log; echo "::error::ctest exited with $status"; exit 1; fi
+          if grep -nE "\[  FAILED  \]|\[  SKIPPED \]|no CUDA device|\*\*\*(Failed|Skipped|Not Run|Timeout|Exception)" tests.log ||
+             grep -nE "VirtualGPU error|no CUDA-capable device" ctest.log ctest.err; then
+            echo "::error::a test failed or was skipped, or the run reported a device problem"; exit 1
+          fi
+          grep -qx "100% tests passed, 0 tests failed out of 6" tests.log
+          echo "kernel launch counter lines: $(grep -c "\[vgpu\]\[counters\]" ctest.log)"
+          for k in undistort_cu.*undistortKernel crop_box_cu.*cropNaiveKernel crop_box_cu.*cropWarpAggKernel \
+                   voxel_grid_cu.*initTableKernel voxel_grid_cu.*insertKernel voxel_grid_cu.*extractKernel \
+                   voxel_grid_cu.*resetKernel pillar_scatter_cu.*initIndexKernel pillar_scatter_cu.*resetKernel \
+                   pillar_scatter_cu.*countKernel pillar_scatter_cu.*compactKernel \
+                   pillar_scatter_cu.*scatterKernel pillar_scatter_cu.*featureKernel; do
+            grep -qE "\[vgpu\]\[counters\] [^ ]*$k" ctest.log || { echo "::error::no launch of $k recorded"; exit 1; }
+          done
