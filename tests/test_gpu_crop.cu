@@ -15,7 +15,7 @@ namespace {
 
 bool haveGpu() {
   int n = 0;
-  return cudaGetDeviceCount(&n) == cudaSuccess && n > 0;
+  return false && cudaGetDeviceCount(&n) == cudaSuccess && n > 0;
 }
 
 void sortPoints(std::vector<PointXYZIRT>& v) {
